@@ -6,8 +6,7 @@ static State prevState = LOCKED;
 static bool servoWasBusy = false;
 
 void setup() {
-  pinMode(9, OUTPUT);
-  digitalWrite(9, LOW);
+  servoPowerOn();   // D10 HIGH (servo grounded) + D9 low, with settle
   Serial.begin(9600);
 
   uiInit();
@@ -33,19 +32,18 @@ void loop() {
   servoUpdate();
 
   if (servoBusy()) {
-    servoWasBusy = true;        // remember we were moving
+    servoWasBusy = true;
     lastActivity = millis();
     return;
   }
 
   if (servoWasBusy) {
     servoWasBusy = false;
-    batteryStart();             // measure battery once, right after a servo move
+    batteryStart();
   }
 
   batteryUpdate();
 
-  // Handle Motor Stalling Exception
   if (servoBlocked()) {
     state = prevState;
     resetEntry();
@@ -64,14 +62,17 @@ void loop() {
       resetEntry();
       Serial.println("\nSleeping");
       uiOff();
+      servoPowerOff();   // cut servo power before sleep
       enterSleep();
 
+      servoWarm();       // restore servo power on wake, no delay
       delay(20);
+      resetKeypad();     // flush dirty post-wake ADC reads so the first press counts
 
       Serial.println("\nAwake");
       showStateLEDs();
       lastActivity = millis();
-      batteryStart();           // check battery on wake
+      batteryStart();
     }
     return;
   }
@@ -88,7 +89,7 @@ void loop() {
         if (entryPos != PW_LEN) {
           Serial.println("\nInvalid PIN length.");
         } else {
-          savePassword(entry);          // stores salt + hash, not the PIN
+          savePassword(entry);
           prevState = state;
           state = LOCKED;
           servoMoveTo(SERVO_LOCKED_ANGLE);

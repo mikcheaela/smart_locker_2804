@@ -7,6 +7,7 @@ const int PW_LEN = 4;
 extern char entry[PW_LEN + 1];
 extern int entryPos;
 char getKey();
+void resetKeypad();
 
 // STATE MACHINE
 enum State { SETUP, LOCKED, UNLOCKED };
@@ -21,13 +22,16 @@ void savePassword(char* newPassword);
 void loadPassword();
 
 // SERVO
-const int SERVO_LOCKED_ANGLE   = 28;
-const int SERVO_UNLOCKED_ANGLE = 120;
+const int SERVO_LOCKED_ANGLE   = 35;
+const int SERVO_UNLOCKED_ANGLE = 118;
 
 void servoMoveTo(int angle);
 void servoUpdate();
 bool servoBlocked();
 bool servoBusy();
+void servoPowerOn();
+void servoPowerOff();
+void servoWarm();
 
 // SLEEP
 void initSleep();

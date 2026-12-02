@@ -41,6 +41,7 @@ static char decodeKey(int reading) {
 static int readKeypad() {
   const int N = 31;
   int s[N];
+  analogRead(KEYPAD_PIN);   // throwaway: settle ADC after an A2 read or wake
   for (int i = 0; i < N; i++) { s[i] = analogRead(KEYPAD_PIN); delayMicroseconds(150); }
   for (int i = 0; i < N; i++)
     for (int j = i + 1; j < N; j++)
@@ -63,6 +64,13 @@ char getKey() {
   return stableKey;
 }
 
+void resetKeypad() {
+  stableKey = 0;
+  candidate = 0;
+  sameCount = 0;
+  for (int i = 0; i < 8; i++) { analogRead(KEYPAD_PIN); delayMicroseconds(200); }  // flush ADC after wake
+}
+
 // ==========================================
 // STATE MACHINE DATA & HELPERS
 // ==========================================
@@ -71,9 +79,9 @@ char  entry[PW_LEN + 1];
 int   entryPos = 0;
 State state;
 
-static uint8_t  salt[4];        // random per-device salt
-static uint32_t storedHash;     // hash of the saved PIN
-static uint32_t hashPin(const char* pin);   // defined in EEPROM section
+static uint8_t  salt[4];
+static uint32_t storedHash;
+static uint32_t hashPin(const char* pin);
 
 void resetEntry() {
   entryPos = 0;
@@ -82,7 +90,7 @@ void resetEntry() {
 
 bool codeMatches() {
   if (entryPos != PW_LEN) return false;
-  return hashPin(entry) == storedHash;   // compare hashes, not the PIN
+  return hashPin(entry) == storedHash;
 }
 
 // ==========================================
@@ -99,8 +107,8 @@ static volatile uint8_t* const EEARL_addr = (volatile uint8_t*)0x41;
 static volatile uint8_t* const EEARH_addr = (volatile uint8_t*)0x42;
 
 static const uint16_t FLAG_ADDR = 0;
-static const uint16_t SALT_ADDR = 1;   // 4 bytes
-static const uint16_t HASH_ADDR = 5;   // 4 bytes
+static const uint16_t SALT_ADDR = 1;
+static const uint16_t HASH_ADDR = 5;
 static const uint8_t  FLAG = 0x00;
 
 static uint8_t readByte(uint16_t addr) {
@@ -116,37 +124,30 @@ static void writeByte(uint16_t addr, uint8_t data) {
   *EEARH_addr = (addr >> 8);
   *EEARL_addr = (addr & 0xFF);
   *EEDR_addr = data;
+  uint8_t sreg = SREG;
+  cli();
   *EECR_addr |= MasterWriteEnable;
   *EECR_addr |= WriteEnable;
+  SREG = sreg;
 }
 
-// Salted, stretched FNV-1a hash. The PIN itself is never stored.
 static uint32_t hashPin(const char* pin) {
-  uint32_t h = 2166136261UL;                 // FNV offset basis
-  for (int i = 0; i < 4; i++) {              // mix in salt
-    h ^= salt[i];
-    h *= 16777619UL;                         // FNV prime
-  }
-  for (int i = 0; i < PW_LEN; i++) {         // mix in PIN
-    h ^= (uint8_t)pin[i];
-    h *= 16777619UL;
-  }
-  for (uint16_t n = 0; n < 1000; n++) {      // stretch: slow brute force
-    h ^= (h >> 13);
-    h *= 16777619UL;
-  }
+  uint32_t h = 2166136261UL;
+  for (int i = 0; i < 4; i++) { h ^= salt[i]; h *= 16777619UL; }
+  for (int i = 0; i < PW_LEN; i++) { h ^= (uint8_t)pin[i]; h *= 16777619UL; }
+  for (uint16_t n = 0; n < 1000; n++) { h ^= (h >> 13); h *= 16777619UL; }
   return h;
 }
 
 bool checkPassword() {
-  return readByte(FLAG_ADDR) == FLAG;        // is a credential saved?
+  return readByte(FLAG_ADDR) == FLAG;
 }
 
 void savePassword(char* newPassword) {
-  uint32_t seed = micros();                  // lightweight entropy for the salt
+  uint32_t seed = micros();
   if (seed == 0) seed = 1;
   for (int i = 0; i < 4; i++) {
-    seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;   // xorshift
+    seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
     salt[i] = (uint8_t)seed;
   }
   storedHash = hashPin(newPassword);
@@ -162,11 +163,12 @@ void loadPassword() {
 }
 
 // ==========================================
-// SERVO DRIVER & STALL DETECTION
+// SERVO DRIVER & STALL DETECTION  (low-side power switch on D10)
 // ==========================================
 
 static const int SERVO_PIN = 9;
 static const int SENSE_PIN = A1;
+static const int SERVO_PWR = 10;   // 2N3904 bases via resistors, HIGH = servo grounded/powered
 
 static const unsigned long PERIOD_US    = 20000;
 static const unsigned long PULSE_MIN_US  = 500;
@@ -201,6 +203,27 @@ static void servoON() {
 
 static void servoOFF() {
   servoEnabled = false;
+  digitalWrite(SERVO_PIN, LOW);
+}
+
+// Servo power switch (low-side transistors on D10)
+void servoPowerOn() {            // boot power-up, with settle delay
+  pinMode(SERVO_PWR, OUTPUT);
+  digitalWrite(SERVO_PWR, HIGH);
+  pinMode(SERVO_PIN, OUTPUT);
+  digitalWrite(SERVO_PIN, LOW);
+  delay(300);
+}
+
+void servoPowerOff() {           // cut servo ground, float the signal
+  digitalWrite(SERVO_PWR, LOW);
+  pinMode(SERVO_PIN, INPUT);
+}
+
+void servoWarm() {               // power on at wake, no delay so the keypress still registers
+  pinMode(SERVO_PWR, OUTPUT);
+  digitalWrite(SERVO_PWR, HIGH);
+  pinMode(SERVO_PIN, OUTPUT);
   digitalWrite(SERVO_PIN, LOW);
 }
 
@@ -294,7 +317,7 @@ void enterSleep() {
   *PCIFR_addr = PCIFR_MASK;
 
   if (!(*PIND_addr & ROW_MASK)) {
-    *SMCR_addr = 0x04 | 0x01; // Power-down mode + Sleep Enable
+    *SMCR_addr = 0x04 | 0x01;
 
     uint8_t t;
     asm volatile(
@@ -323,10 +346,11 @@ ISR(PCINT2_vect) {
 // LED + BUZZER (User Interface)
 // ==========================================
 
-static const int LED_YELLOW = 5;   // D5, pin 11
-static const int LED_GREEN  = 6;   // D6, pin 12
-static const int LED_RED    = 7;   // D7, pin 13
-static const int BUZZER     = 8;   // D8, pin 14
+static const int LED_YELLOW = 5;
+static const int LED_GREEN  = 6;
+static const int LED_RED    = 7;
+static const int BUZZER     = 8;
+static const int LED_BRIGHT = 80;   // 0-255, lower = dimmer (yellow/green only; red is D7, no PWM)
 
 void uiInit() {
   pinMode(LED_YELLOW, OUTPUT);
@@ -342,19 +366,19 @@ void uiInit() {
 void showStateLEDs() {
   digitalWrite(LED_RED, LOW);
   if (state == UNLOCKED) {
-    digitalWrite(LED_GREEN,  HIGH);
+    analogWrite(LED_GREEN, LED_BRIGHT);
     digitalWrite(LED_YELLOW, LOW);
-  } else {                      // SETUP or LOCKED = waiting for a code
-    digitalWrite(LED_GREEN,  LOW);
-    digitalWrite(LED_YELLOW, HIGH);
+  } else {
+    digitalWrite(LED_GREEN, LOW);
+    analogWrite(LED_YELLOW, LED_BRIGHT);
   }
 }
 
-void beepCorrect() {            // correct PIN, high beep
+void beepCorrect() {
   tone(BUZZER, 2000, 150);
 }
 
-static void beepWrong() {       // wrong PIN, womp-womp
+static void beepWrong() {
   tone(BUZZER, 800, 180);
   delay(200);
   tone(BUZZER, 500, 260);
@@ -384,27 +408,28 @@ void uiOff() {
 // BATTERY INDICATOR
 // ==========================================
 
-static const int BATTERY_PIN = A2;   // divider read node
-static const int BATTERY_SW  = 13;   // D13
-static const int LOW_ADC = 716;
-static const int RECOVER = 737;
+static const int BATTERY_PIN = A2;
+static const int BATTERY_SW  = 13;
+static const int LOW_ADC = 802;
+static const int RECOVER = 822;
 
 static bool lowFlag = false;
 static bool measuring = false;
 static unsigned long measuringStart = 0;
+static int lowCount = 0;
 
 void batteryInit() {
   pinMode(BATTERY_SW, OUTPUT);
-  digitalWrite(BATTERY_SW, LOW);       // divider off at rest
+  digitalWrite(BATTERY_SW, LOW);
 }
 
 void batteryStart() {
-  digitalWrite(BATTERY_SW, HIGH);      // divider ON
+  digitalWrite(BATTERY_SW, HIGH);
   measuringStart = millis();
   measuring = true;
 }
 
-static void batteryAlert() {           // distinct low-battery signal
+static void batteryAlert() {
   for (int i = 0; i < 2; i++) {
     digitalWrite(LED_RED, HIGH);
     tone(BUZZER, 400, 120);
@@ -414,21 +439,29 @@ static void batteryAlert() {           // distinct low-battery signal
   }
   noTone(BUZZER);
   digitalWrite(BUZZER, LOW);
-  showStateLEDs();                     // restore normal LED
+  showStateLEDs();
 }
 
 void batteryUpdate() {
   if (!measuring) return;
-  if (millis() - measuringStart < 10) return;   // let the divider settle
+  if (millis() - measuringStart < 10) return;
 
+  analogRead(BATTERY_PIN);
   long sum = 0;
   for (int i = 0; i < 8; i++) sum += analogRead(BATTERY_PIN);
-  digitalWrite(BATTERY_SW, LOW);       // divider OFF (save power)
+  digitalWrite(BATTERY_SW, LOW);
   measuring = false;
 
   int r = sum / 8;
-  if (!lowFlag && r < LOW_ADC) lowFlag = true;    // hysteresis
-  if (lowFlag && r > RECOVER)  lowFlag = false;
+
+  if (r < LOW_ADC) {
+    if (lowCount < 3) lowCount++;
+  } else {
+    lowCount = 0;
+  }
+
+  if (!lowFlag && lowCount >= 3) lowFlag = true;
+  if (lowFlag && r > RECOVER)   lowFlag = false;
   if (lowFlag) batteryAlert();
 }
 
